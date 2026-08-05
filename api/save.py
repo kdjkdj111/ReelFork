@@ -504,6 +504,7 @@ class handler(BaseHTTPRequestHandler):
             category=category,
             thumbnail_url=thumbnail_url,
             menu=menu,
+            search_query=search_query,
         )
 
         elapsed = round(time.time() - t_start, 2)
