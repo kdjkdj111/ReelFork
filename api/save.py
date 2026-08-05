@@ -231,12 +231,12 @@ def save_to_notion(
     if menu:
         properties["메인 메뉴"] = {"rich_text": [{"text": {"content": menu}}]}
 
-    # 네이버/카카오 앱 딥링크
+    # 네이버/카카오 앱 딥링크 (Notion URL 속성은 https만 허용하므로 유니버셜 웹 링크 사용)
     if search_query:
         import urllib.parse
         encoded_query = urllib.parse.quote(search_query)
-        properties["네이버 앱"] = {"url": f"nmap://search?query={encoded_query}&appname=reelfork"}
-        properties["카카오맵 앱"] = {"url": f"kakaomap://search?q={encoded_query}"}
+        properties["네이버 앱"] = {"url": f"https://m.map.naver.com/search2/search.naver?query={encoded_query}"}
+        properties["카카오맵 앱"] = {"url": f"https://map.kakao.com/link/search/{encoded_query}"}
 
     # 지역 (주소 첫 단어에서 추출)
     if address:
