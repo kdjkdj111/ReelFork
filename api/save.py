@@ -209,6 +209,7 @@ def save_to_notion(
     category: Optional[str] = None,
     thumbnail_url: Optional[str] = None,
     menu: Optional[str] = None,
+    search_query: Optional[str] = None,
 ) -> dict:
     if not NOTION_API_KEY or not NOTION_DB_ID:
         return {"error": "Notion 환경 변수 미설정"}
@@ -229,6 +230,13 @@ def save_to_notion(
     # 메인 메뉴
     if menu:
         properties["메인 메뉴"] = {"rich_text": [{"text": {"content": menu}}]}
+
+    # 네이버/카카오 앱 딥링크
+    if search_query:
+        import urllib.parse
+        encoded_query = urllib.parse.quote(search_query)
+        properties["네이버 앱"] = {"url": f"nmap://search?query={encoded_query}&appname=reelfork"}
+        properties["카카오맵 앱"] = {"url": f"kakaomap://search?q={encoded_query}"}
 
     # 지역 (주소 첫 단어에서 추출)
     if address:
@@ -308,7 +316,7 @@ def save_to_notion(
                     popped_any = True
             
             if not popped_any:
-                for key in ["가게 인스타", "지역", "카테고리", "방문", "주소"]:
+                for key in ["가게 인스타", "지역", "카테고리", "방문", "주소", "네이버 앱", "카카오맵 앱"]:
                     properties.pop(key, None)
             try:
                 page = notion.pages.create(
