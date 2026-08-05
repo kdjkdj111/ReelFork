@@ -84,9 +84,18 @@ def fetch_instagram_data(instagram_url: str) -> tuple[bool, str, Optional[str]]:
 # ══════════════════════════════════════════════════════════
 #  Step 2: Gemini — 식당명 + 카테고리 추출
 # ══════════════════════════════════════════════════════════
-def extract_restaurant_info(caption: str) -> tuple[bool, str, str, str]:
-    """Returns (success, restaurant_name, search_query, category)"""
+def extract_restaurant_info(caption: str) -> tuple[bool, str, str, str, str]:
+    """Returns (success, restaurant_name, search_query, category, menu)"""
     genai.configure(api_key=GEMINI_API_KEY)
+
+    from typing import TypedDict
+
+    class RestaurantInfo(TypedDict):
+        restaurant_name: str
+        category: str
+        location_hint: str
+        search_query: str
+        recommended_menu: str
 
     prompt = f"""다음은 인스타그램 게시물 본문입니다.
 
@@ -94,23 +103,24 @@ def extract_restaurant_info(caption: str) -> tuple[bool, str, str, str]:
 {caption[:2000]}
 
 이 본문이 '음식점(식당)'이나 '카페'를 소개하는 글인지 먼저 판단하세요. 
-만약 옷가게, 소품샵, 팝업스토어, 전시회, 화장품, 개인 일상글 등 맛집/카페와 무관한 게시물이라면, 억지로 정보를 찾지 말고 "restaurant_name"에 반드시 null을 반환하세요.
-오직 맛집/카페일 경우에만 아래 JSON 형식으로 응답하세요:
-{{
-  "restaurant_name": "식당 또는 카페 이름 (맛집/카페가 아니면 null)",
-  "category": "한식|카페|일식|중식|양식|술집|분식|아시안|디저트|기타 중 정확히 하나",
-  "location_hint": "언급된 동네나 지역명 (없으면 빈 문자열)",
-  "search_query": "네이버 지도 검색 쿼리 (이름+지역, 예: 홍대 몽카페)"
-}}"""
+만약 옷가게, 소품샵, 팝업스토어, 전시회, 개인 일상글 등 맛집/카페와 무관한 게시물이라면 억지로 정보를 찾지 말고 "restaurant_name"에 "null"을 반환하세요.
+맛집/카페일 경우 주어진 스키마에 맞게 정보를 추출하세요.
+- category: 한식|카페|일식|중식|양식|술집|분식|아시안|디저트|기타 중 하나
+- search_query: 네이버 지도 검색 쿼리 (이름+지역, 예: 홍대 몽카페)
+- recommended_menu: 본문에 언급된 메뉴 최대 3개 (예: 비빔국수, 곱창전골). 없으면 빈 문자열
+"""
 
-    models_to_try = ["gemini-3.1-flash-lite", "gemini-1.5-flash-8b", "gemini-1.5-flash"]
+    models_to_try = ["gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
 
     for model_name in models_to_try:
         try:
             model = genai.GenerativeModel(model_name)
             resp  = model.generate_content(
                 prompt,
-                generation_config=genai.GenerationConfig(response_mime_type="application/json")
+                generation_config=genai.GenerationConfig(
+                    response_mime_type="application/json",
+                    response_schema=RestaurantInfo
+                )
             )
             clean = resp.text.strip()
             data  = json.loads(clean)
@@ -118,19 +128,20 @@ def extract_restaurant_info(caption: str) -> tuple[bool, str, str, str]:
             name     = data.get("restaurant_name")
             query    = data.get("search_query", name or "")
             category = data.get("category", "기타") or "기타"
+            menu     = data.get("recommended_menu", "") or ""
 
             if not name or name == "null":
                 print(f"[Gemini] 본문: {caption[:300]}")
                 print(f"[Gemini] 결과: {clean}")
-                return False, "", "맛집이나 카페를 소개하는 게시글이 아닙니다. 저장을 취소합니다.", "기타"
+                return False, "", "맛집이나 카페를 소개하는 게시글이 아닙니다. 저장을 취소합니다.", "기타", ""
 
-            return True, str(name), str(query), str(category)
+            return True, str(name), str(query), str(category), str(menu)
         except Exception as e:
             if "404" in str(e):
                 continue
-            return False, "", str(e), "기타"
+            return False, "", str(e), "기타", ""
 
-    return False, "", "모든 Gemini 모델 실패 (404 오류)", "기타"
+    return False, "", "모든 Gemini 모델 실패 (404 오류)", "기타", ""
 
 
 # ══════════════════════════════════════════════════════════
@@ -197,6 +208,7 @@ def save_to_notion(
     lon: Optional[float] = None,
     category: Optional[str] = None,
     thumbnail_url: Optional[str] = None,
+    menu: Optional[str] = None,
 ) -> dict:
     if not NOTION_API_KEY or not NOTION_DB_ID:
         return {"error": "Notion 환경 변수 미설정"}
@@ -213,6 +225,10 @@ def save_to_notion(
     # 카테고리
     if category:
         properties["카테고리"] = {"select": {"name": category}}
+
+    # 메인 메뉴
+    if menu:
+        properties["메인 메뉴"] = {"rich_text": [{"text": {"content": menu}}]}
 
     # 지역 (주소 첫 단어에서 추출)
     if address:
@@ -458,11 +474,11 @@ class handler(BaseHTTPRequestHandler):
         print(f"[ReelFork v7] 캡션 {len(caption)}자 / 썸네일: {bool(thumbnail_url)}")
 
         # ── Step 2: Gemini
-        ok, restaurant_name, search_query, category = extract_restaurant_info(caption)
+        ok, restaurant_name, search_query, category, menu = extract_restaurant_info(caption)
         if not ok:
             self._json(400, {"success": False, "message": f"❌ {search_query}"})
             return
-        print(f"[ReelFork v7] {restaurant_name} / {category} / 검색어: {search_query}")
+        print(f"[ReelFork v7] {restaurant_name} / {category} / 메뉴: {menu} / 검색어: {search_query}")
 
         # ── Step 3: Naver
         address, naver_link, lat, lon = search_naver_address(search_query)
@@ -479,6 +495,7 @@ class handler(BaseHTTPRequestHandler):
             lon=lon,
             category=category,
             thumbnail_url=thumbnail_url,
+            menu=menu,
         )
 
         elapsed = round(time.time() - t_start, 2)
@@ -499,6 +516,7 @@ class handler(BaseHTTPRequestHandler):
             "message":         msg,
             "restaurant_name": restaurant_name,
             "category":        category,
+            "menu":            menu or "",
             "address":         addr_display,
             "naver_link":      naver_link or "",
             "registered_by":   nickname,
