@@ -26,6 +26,10 @@ Notion API (DB에 페이지 생성)
 |:---:|:---:|
 | ![home](docs/home.png) | ![stats](docs/stats.png) |
 
+**저장 결과 — Notion DB**
+
+![notion](docs/notion.png)
+
 <br />
 
 ## 셋업
