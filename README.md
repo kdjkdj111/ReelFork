@@ -30,6 +30,10 @@ Notion API (DB에 페이지 생성)
 
 ![notion](docs/notion.png)
 
+**지도 뷰**
+
+![map](docs/map.png)
+
 <br />
 
 ## 셋업
