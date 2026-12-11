@@ -9,13 +9,18 @@
 # ───────────────────────────────────────────────────────────
 
 from http.server import BaseHTTPRequestHandler
+import base64
+import hashlib
+import html
 import json
 import os
 import re
 import time
+import urllib.parse
 import requests
 import pyproj
 from typing import Optional
+from cryptography.fernet import Fernet, InvalidToken
 from notion_client import Client as NotionClient
 import google.generativeai as genai
 
@@ -25,12 +30,194 @@ _raw_db_id     = _raw_db_id.split("/")[-1]
 _match         = re.search(r"([a-fA-F0-9]{32})$", _raw_db_id.replace("-", ""))
 NOTION_DB_ID   = _match.group(1) if _match else _raw_db_id
 
+NOTION_OAUTH_CLIENT_ID     = os.environ.get("NOTION_OAUTH_CLIENT_ID", "").strip()
+NOTION_OAUTH_CLIENT_SECRET = os.environ.get("NOTION_OAUTH_CLIENT_SECRET", "").strip()
+NOTION_OAUTH_REDIRECT_URI  = os.environ.get("NOTION_OAUTH_REDIRECT_URI", "").strip()
+APP_SECRET_KEY             = os.environ.get("APP_SECRET_KEY", "").strip()
+
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 APIFY_API_TOKEN     = os.environ.get("APIFY_API_TOKEN", "").strip()
 NAVER_CLIENT_ID     = os.environ.get("NAVER_CLIENT_ID", "").strip()
 NAVER_CLIENT_SECRET = os.environ.get("NAVER_CLIENT_SECRET", "").strip()
 
 APIFY_ACTOR_ID = "apify~instagram-scraper"
+
+
+# ══════════════════════════════════════════════════════════
+#  Stateless Key Encryption & Notion OAuth Helpers
+# ══════════════════════════════════════════════════════════
+def _get_fernet() -> Optional[Fernet]:
+    if not APP_SECRET_KEY:
+        return None
+    derived = base64.urlsafe_b64encode(hashlib.sha256(APP_SECRET_KEY.encode("utf-8")).digest())
+    return Fernet(derived)
+
+
+def encrypt_user_key(notion_token: str, notion_db_id: str) -> str:
+    f = _get_fernet()
+    if not f:
+        raise ValueError("서버에 APP_SECRET_KEY 환경 변수가 설정되지 않았습니다.")
+    payload = json.dumps({"t": notion_token, "d": notion_db_id.replace("-", "")}, separators=(",", ":")).encode("utf-8")
+    return "rf1_" + f.encrypt(payload).decode("ascii")
+
+
+def decrypt_user_key(user_key: str) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """Returns (notion_token, notion_db_id, error_message)"""
+    f = _get_fernet()
+    if not f:
+        return None, None, "서버에 APP_SECRET_KEY 환경 변수가 설정되지 않았습니다."
+    raw = (user_key or "").strip()
+    if raw.startswith("rf1_"):
+        raw = raw[4:]
+    try:
+        data = json.loads(f.decrypt(raw.encode("ascii")).decode("utf-8"))
+        token = (data.get("t") or "").strip()
+        db_id = (data.get("d") or "").strip().replace("-", "")
+        if not token or not db_id:
+            return None, None, "유효하지 않은 노션 연결 키입니다."
+        return token, db_id, None
+    except (InvalidToken, Exception):
+        return None, None, "유효하지 않은 노션 연결 키입니다. 노션 다시 연결하기로 새 키를 발급받아 주세요."
+
+
+def resolve_or_create_notion_db(access_token: str, duplicated_template_id: Optional[str]) -> tuple[Optional[str], Optional[str]]:
+    """OAuth 연결 후 사용자의 맛집 DB ID를 찾거나 자동 생성합니다."""
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "Notion-Version": "2022-06-28",
+        "Content-Type": "application/json",
+    }
+
+    # 1) 템플릿 복제 ID가 내려온 경우: DB 자체인지, 페이지 안의 인라인 DB인지 확인
+    if duplicated_template_id:
+        clean_id = duplicated_template_id.replace("-", "")
+        db_res = requests.get(f"https://api.notion.com/v1/databases/{clean_id}", headers=headers, timeout=15)
+        if db_res.status_code == 200:
+            return clean_id, None
+
+        children_res = requests.get(f"https://api.notion.com/v1/blocks/{clean_id}/children", headers=headers, timeout=15)
+        if children_res.status_code == 200:
+            for block in children_res.json().get("results", []):
+                if block.get("type") == "child_database":
+                    return block["id"].replace("-", ""), None
+
+    # 2) 접근 가능한 기존 DB 검색
+    search_db = requests.post(
+        "https://api.notion.com/v1/search",
+        headers=headers,
+        json={"filter": {"value": "database", "property": "object"}, "page_size": 5},
+        timeout=15,
+    )
+    if search_db.status_code == 200:
+        results = search_db.json().get("results", [])
+        if results:
+            return results[0]["id"].replace("-", ""), None
+
+    # 3) 접근 가능한 페이지가 있으면 그 아래에 ReelFork 맛집 DB 자동 생성
+    search_page = requests.post(
+        "https://api.notion.com/v1/search",
+        headers=headers,
+        json={"filter": {"value": "page", "property": "object"}, "page_size": 5},
+        timeout=15,
+    )
+    if search_page.status_code == 200:
+        pages = search_page.json().get("results", [])
+        if pages:
+            parent_page_id = pages[0]["id"]
+            create_payload = {
+                "parent": {"type": "page_id", "page_id": parent_page_id},
+                "icon": {"type": "emoji", "emoji": "🐷"},
+                "title": [{"type": "text", "text": {"content": "ReelFork 맛집 지도"}}],
+                "properties": {
+                    "식당 이름":   {"title": {}},
+                    "주소":        {"rich_text": {}},
+                    "인스타 링크": {"url": {}},
+                    "등록자":      {"select": {}},
+                    "카테고리":    {"select": {}},
+                    "지역":        {"select": {}},
+                    "메인 메뉴":   {"rich_text": {}},
+                    "방문":        {"checkbox": {}},
+                    "가게 인스타": {"url": {}},
+                    "네이버 앱":   {"url": {}},
+                    "카카오맵 앱": {"url": {}},
+                },
+            }
+            created = requests.post("https://api.notion.com/v1/databases", headers=headers, json=create_payload, timeout=15)
+            if created.status_code in (200, 201):
+                return created.json()["id"].replace("-", ""), None
+            return None, f"맛집 DB 자동 생성 실패: {created.text[:200]}"
+
+    return None, "연결된 노션 페이지나 데이터베이스를 찾지 못했습니다. OAuth 화면에서 템플릿 사용 또는 페이지 1개 이상을 선택해 주세요."
+
+
+def render_oauth_result_html(
+    success: bool,
+    user_key: str = "",
+    db_id: str = "",
+    workspace_name: str = "",
+    error_message: str = "",
+) -> str:
+    if not success:
+        safe_err = html.escape(error_message or "알 수 없는 오류가 발생했습니다.")
+        return f"""<!DOCTYPE html>
+<html lang="ko"><head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>🐷 ReelFork — 연결 실패</title>
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #f8fafc; color: #1e293b; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 1.5rem; }}
+  .card {{ background: #fff; border-radius: 1.5rem; padding: 2rem; max-width: 440px; width: 100%; text-align: center; box-shadow: 0 12px 32px rgba(0,0,0,0.08); }}
+  h1 {{ font-size: 1.35rem; margin: 0.5rem 0 1rem; }}
+  .err {{ background: #fef2f2; color: #b91c1c; padding: 1rem; border-radius: 0.8rem; font-size: 0.9rem; line-height: 1.5; word-break: break-word; }}
+  a {{ display: inline-block; margin-top: 1.2rem; padding: 0.8rem 1.4rem; background: #ff6b35; color: #fff; border-radius: 0.8rem; text-decoration: none; font-weight: 700; }}
+</style></head>
+<body><div class="card"><div style="font-size:3rem">😥</div><h1>노션 연결에 실패했어요</h1><div class="err">{safe_err}</div><a href="/">홈으로 돌아가기</a></div></body></html>"""
+
+    safe_ws  = html.escape(workspace_name or "내 노션")
+    safe_key = html.escape(user_key)
+    notion_url = f"https://www.notion.so/{db_id}"
+    stats_url  = f"/stats?key={urllib.parse.quote(user_key)}"
+
+    return f"""<!DOCTYPE html>
+<html lang="ko"><head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>🐷 ReelFork — 노션 연결 완료</title>
+<style>
+  * {{ box-sizing: border-box; }}
+  body {{ font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #f8fafc; color: #1e293b; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 1.5rem; }}
+  .card {{ background: #fff; border-radius: 1.75rem; padding: 2.2rem 1.75rem; max-width: 440px; width: 100%; text-align: center; box-shadow: 0 12px 36px rgba(0,0,0,0.08); }}
+  h1 {{ font-size: 1.45rem; margin: 0.4rem 0 0.4rem; color: #ff6b35; }}
+  .sub {{ color: #64748b; font-size: 0.92rem; margin-bottom: 1.4rem; line-height: 1.5; }}
+  .key-box {{ background: #f1f5f9; border: 1px solid #e2e8f0; border-radius: 0.9rem; padding: 0.9rem; font-family: monospace; font-size: 0.78rem; word-break: break-all; text-align: left; color: #0f172a; max-height: 110px; overflow-y: auto; }}
+  .btn {{ display: block; width: 100%; padding: 0.95rem; border-radius: 0.9rem; border: none; font-size: 0.98rem; font-weight: 700; cursor: pointer; text-decoration: none; margin-top: 0.75rem; }}
+  .btn-primary {{ background: linear-gradient(135deg, #ff6b35, #ff9f1c); color: #fff; }}
+  .btn-secondary {{ background: #f8fafc; color: #334155; border: 1px solid #e2e8f0; }}
+  .guide {{ text-align: left; background: #fff7ed; border-radius: 0.9rem; padding: 1rem; margin-top: 1.2rem; font-size: 0.85rem; line-height: 1.6; color: #9a3412; }}
+</style></head>
+<body>
+  <div class="card">
+    <div style="font-size:3.2rem">🎉</div>
+    <h1>노션 연결 완료!</h1>
+    <p class="sub"><strong>{safe_ws}</strong>에 맛집 DB가 준비되었어요.<br />아래 개인 키를 복사해 iOS 단축어에 붙여넣으세요.</p>
+    <div class="key-box" id="userKey">{safe_key}</div>
+    <button class="btn btn-primary" id="copyBtn" onclick="copyKey()">📋 노션 연결 키 복사하기</button>
+    <a class="btn btn-secondary" href="{notion_url}" target="_blank">🗺️ 내 노션 맛집 DB 열기</a>
+    <a class="btn btn-secondary" href="{stats_url}">📊 내 맛집 통계 보기</a>
+    <div class="guide">
+      <strong>다음 단계</strong><br />
+      1. 위 <strong>노션 연결 키</strong>를 복사하세요.<br />
+      2. iOS 단축어 설치(또는 편집) 시 <strong>key</strong> 항목에 붙여넣으면 끝!<br />
+      3. 이 키는 서버에 저장되지 않으니 필요 시 안전하게 보관해 주세요.
+    </div>
+  </div>
+  <script>
+    function copyKey() {{
+      const text = document.getElementById('userKey').textContent.trim();
+      navigator.clipboard.writeText(text).then(() => {{
+        const btn = document.getElementById('copyBtn');
+        btn.textContent = '✅ 복사 완료!';
+        setTimeout(() => btn.textContent = '📋 노션 연결 키 복사하기', 2000);
+      }});
+    }}
+  </script>
+</body></html>"""
 
 
 # ══════════════════════════════════════════════════════════
@@ -214,11 +401,15 @@ def save_to_notion(
     thumbnail_url: Optional[str] = None,
     menu: Optional[str] = None,
     search_query: Optional[str] = None,
+    notion_api_key: Optional[str] = None,
+    notion_db_id: Optional[str] = None,
 ) -> dict:
-    if not NOTION_API_KEY or not NOTION_DB_ID:
+    api_key = (notion_api_key or NOTION_API_KEY or "").strip()
+    db_id   = (notion_db_id or NOTION_DB_ID or "").strip()
+    if not api_key or not db_id:
         return {"error": "Notion 환경 변수 미설정"}
 
-    notion = NotionClient(auth=NOTION_API_KEY, notion_version="2025-09-03")
+    notion = NotionClient(auth=api_key, notion_version="2025-09-03")
 
     properties: dict = {
         "식당 이름":  {"title": [{"text": {"content": restaurant_name}}]},
@@ -292,7 +483,7 @@ def save_to_notion(
 
     try:
         create_kwargs: dict = {
-            "parent":     {"database_id": NOTION_DB_ID},
+            "parent":     {"database_id": db_id},
             "properties": properties,
         }
         if cover:
@@ -324,7 +515,7 @@ def save_to_notion(
                     properties.pop(key, None)
             try:
                 page = notion.pages.create(
-                    parent={"database_id": NOTION_DB_ID},
+                    parent={"database_id": db_id},
                     properties=properties,
                 )
                 return {"notion_page_id": page["id"], "page_obj": page, "warning": f"일부 속성이 누락되어 제외됨: {error_msg}"}
@@ -336,18 +527,21 @@ def save_to_notion(
 # ══════════════════════════════════════════════════════════
 #  Stats: Notion DB 집계
 # ══════════════════════════════════════════════════════════
-def get_stats() -> dict:
-    if not NOTION_API_KEY or not NOTION_DB_ID:
+def get_stats(
+    notion_api_key: Optional[str] = None,
+    notion_db_id: Optional[str] = None,
+) -> dict:
+    api_key = (notion_api_key or NOTION_API_KEY or "").strip()
+    db_id   = (notion_db_id or NOTION_DB_ID or "").strip()
+    if not api_key or not db_id:
         return {"error": "Notion 환경 변수 미설정"}
 
-    notion    = NotionClient(auth=NOTION_API_KEY, notion_version="2025-09-03")
     all_pages = []
     cursor    = None
 
     try:
-        import requests
         headers = {
-            "Authorization": f"Bearer {NOTION_API_KEY}",
+            "Authorization": f"Bearer {api_key}",
             "Notion-Version": "2022-06-28",
             "Content-Type": "application/json"
         }
@@ -357,7 +551,7 @@ def get_stats() -> dict:
                 payload["start_cursor"] = cursor
             
             res = requests.post(
-                f"https://api.notion.com/v1/databases/{NOTION_DB_ID}/query",
+                f"https://api.notion.com/v1/databases/{db_id}/query",
                 headers=headers,
                 json=payload
             )
@@ -370,7 +564,7 @@ def get_stats() -> dict:
             cursor = result.get("next_cursor")
     except Exception as e:
         import traceback
-        return {"error": f"{str(e)} | Response: {res.text if 'res' in locals() else ''}", "traceback": traceback.format_exc(), "debug_db_id": NOTION_DB_ID}
+        return {"error": f"{str(e)} | Response: {res.text if 'res' in locals() else ''}", "traceback": traceback.format_exc(), "debug_db_id": db_id}
 
     total          = len(all_pages)
     visited        = 0
@@ -435,6 +629,21 @@ class handler(BaseHTTPRequestHandler):
         except Exception as e:
             self._json(500, {"error": f"{filename} 로딩 실패: {e}"})
 
+    def _html_str(self, status: int, content: str):
+        data = content.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _get_redirect_uri(self) -> str:
+        if NOTION_OAUTH_REDIRECT_URI:
+            return NOTION_OAUTH_REDIRECT_URI
+        host = self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "localhost:3000"
+        proto = self.headers.get("X-Forwarded-Proto") or ("http" if host.startswith("localhost") else "https")
+        return f"{proto}://{host}/api/auth/callback"
+
     def do_OPTIONS(self):
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin",  "*")
@@ -443,24 +652,102 @@ class handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
-        path = self.path.split("?")[0].rstrip("/") or "/"
+        parsed = urllib.parse.urlparse(self.path)
+        path   = parsed.path.rstrip("/") or "/"
+        qs     = urllib.parse.parse_qs(parsed.query)
 
         if path in ("/", "/index.html"):
             self._html("index.html")
         elif path == "/stats":
             self._html("stats.html")
         elif path == "/api/stats":
-            self._json(200, get_stats())
+            user_key = (qs.get("key", [""])[0] or "").strip()
+            if user_key:
+                u_token, u_db, err = decrypt_user_key(user_key)
+                if err:
+                    self._json(401, {"error": err})
+                    return
+                self._json(200, get_stats(notion_api_key=u_token, notion_db_id=u_db))
+            else:
+                self._json(200, get_stats())
+        elif path == "/api/auth/login":
+            if not NOTION_OAUTH_CLIENT_ID or not NOTION_OAUTH_CLIENT_SECRET or not APP_SECRET_KEY:
+                self._html_str(500, render_oauth_result_html(
+                    False,
+                    error_message="서버에 Notion OAuth 환경 변수(NOTION_OAUTH_CLIENT_ID, NOTION_OAUTH_CLIENT_SECRET, APP_SECRET_KEY)가 아직 설정되지 않았습니다."
+                ))
+                return
+            redirect_uri = self._get_redirect_uri()
+            auth_url = "https://api.notion.com/v1/oauth/authorize?" + urllib.parse.urlencode({
+                "client_id":     NOTION_OAUTH_CLIENT_ID,
+                "response_type": "code",
+                "owner":         "user",
+                "redirect_uri":  redirect_uri,
+            })
+            self.send_response(302)
+            self.send_header("Location", auth_url)
+            self.end_headers()
+        elif path == "/api/auth/callback":
+            oauth_error = (qs.get("error", [""])[0] or "").strip()
+            if oauth_error:
+                self._html_str(400, render_oauth_result_html(False, error_message=f"노션 인증이 취소되었거나 실패했습니다: {oauth_error}"))
+                return
+
+            code = (qs.get("code", [""])[0] or "").strip()
+            if not code:
+                self._html_str(400, render_oauth_result_html(False, error_message="인증 코드(code)가 누락되었습니다."))
+                return
+
+            if not NOTION_OAUTH_CLIENT_ID or not NOTION_OAUTH_CLIENT_SECRET or not APP_SECRET_KEY:
+                self._html_str(500, render_oauth_result_html(False, error_message="서버 OAuth 환경 변수가 설정되지 않았습니다."))
+                return
+
+            try:
+                redirect_uri = self._get_redirect_uri()
+                basic = base64.b64encode(f"{NOTION_OAUTH_CLIENT_ID}:{NOTION_OAUTH_CLIENT_SECRET}".encode("utf-8")).decode("ascii")
+                token_res = requests.post(
+                    "https://api.notion.com/v1/oauth/token",
+                    headers={
+                        "Authorization": f"Basic {basic}",
+                        "Content-Type":  "application/json",
+                    },
+                    json={
+                        "grant_type":   "authorization_code",
+                        "code":         code,
+                        "redirect_uri": redirect_uri,
+                    },
+                    timeout=20,
+                )
+                if token_res.status_code != 200:
+                    self._html_str(502, render_oauth_result_html(False, error_message=f"노션 토큰 발급 실패 (HTTP {token_res.status_code}): {token_res.text[:200]}"))
+                    return
+
+                token_data     = token_res.json()
+                access_token   = (token_data.get("access_token") or "").strip()
+                workspace_name = token_data.get("workspace_name") or "내 노션"
+                dup_id         = token_data.get("duplicated_template_id")
+
+                db_id, db_err = resolve_or_create_notion_db(access_token, dup_id)
+                if db_err or not db_id:
+                    self._html_str(400, render_oauth_result_html(False, error_message=db_err or "맛집 DB를 확인하지 못했습니다."))
+                    return
+
+                user_key = encrypt_user_key(access_token, db_id)
+                self._html_str(200, render_oauth_result_html(True, user_key=user_key, db_id=db_id, workspace_name=workspace_name))
+            except Exception as e:
+                self._html_str(500, render_oauth_result_html(False, error_message=f"연결 처리 중 오류: {str(e)}"))
         else:
             self._json(200, {
                 "status":   "ok",
                 "service":  "🐷 ReelFork",
-                "version":  "7.0.0",
+                "version":  "7.1.0",
                 "pipeline": "Apify → Gemini → Naver → Notion",
             })
 
     def do_POST(self):
         t_start = time.time()
+        parsed  = urllib.parse.urlparse(self.path)
+        qs      = urllib.parse.parse_qs(parsed.query)
 
         try:
             length = int(self.headers.get("Content-Length", 0))
@@ -471,12 +758,22 @@ class handler(BaseHTTPRequestHandler):
 
         instagram_url = (body.get("url") or "").strip()
         nickname      = (body.get("nickname") or "익명").strip()[:20]
+        user_key      = (body.get("key") or body.get("user_key") or qs.get("key", [""])[0] or "").strip()
 
         if not instagram_url:
             self._json(400, {"success": False, "message": "url 파라미터가 필요합니다."})
             return
 
-        print(f"[ReelFork v7] 저장 시작 | {instagram_url} | by {nickname}")
+        # 개인 노션 연결 키가 넘어온 경우 사전에 복호화 검증 (잘못된 키로 Apify 크레딧 소모 방지)
+        target_notion_key: Optional[str] = None
+        target_notion_db:  Optional[str] = None
+        if user_key:
+            target_notion_key, target_notion_db, key_err = decrypt_user_key(user_key)
+            if key_err:
+                self._json(401, {"success": False, "message": f"❌ {key_err}"})
+                return
+
+        print(f"[ReelFork v7] 저장 시작 | {instagram_url} | by {nickname} | custom_key={bool(user_key)}")
 
         # ── Step 1: Apify
         ok, caption, thumbnail_url = fetch_instagram_data(instagram_url)
@@ -509,6 +806,8 @@ class handler(BaseHTTPRequestHandler):
             thumbnail_url=thumbnail_url,
             menu=menu,
             search_query=search_query,
+            notion_api_key=target_notion_key,
+            notion_db_id=target_notion_db,
         )
 
         elapsed = round(time.time() - t_start, 2)

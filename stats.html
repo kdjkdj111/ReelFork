@@ -223,7 +223,7 @@
     async function load() {
       const container = document.getElementById("content");
       try {
-        const res  = await fetch("/api/stats");
+        const res  = await fetch("/api/stats" + window.location.search);
         const data = await res.json();
 
         if (data.error) {
