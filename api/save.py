@@ -19,8 +19,6 @@ from typing import Optional
 from notion_client import Client as NotionClient
 import google.generativeai as genai
 
-import re
-
 NOTION_API_KEY = os.environ.get("NOTION_API_KEY", "").strip()
 _raw_db_id     = os.environ.get("NOTION_DB_ID", "").strip().split("?")[0].rstrip("/")
 _raw_db_id     = _raw_db_id.split("/")[-1]
@@ -40,8 +38,12 @@ APIFY_ACTOR_ID = "apify~instagram-scraper"
 # ══════════════════════════════════════════════════════════
 def fetch_instagram_data(instagram_url: str) -> tuple[bool, str, Optional[str]]:
     """Returns (success, caption_or_error, thumbnail_url)"""
+    if not APIFY_API_TOKEN:
+        return False, "서버에 APIFY_API_TOKEN 환경 변수가 설정되지 않았습니다.", None
+
     run_url = f"https://api.apify.com/v2/acts/{APIFY_ACTOR_ID}/run-sync-get-dataset-items"
-    params  = {"token": APIFY_API_TOKEN, "timeout": 60, "memory": 1024}
+    headers = {"Authorization": f"Bearer {APIFY_API_TOKEN}"}
+    params  = {"timeout": 60, "memory": 1024}
     payload = {
         "directUrls":    [instagram_url],
         "resultsType":   "posts",
@@ -50,7 +52,9 @@ def fetch_instagram_data(instagram_url: str) -> tuple[bool, str, Optional[str]]:
     }
 
     try:
-        res = requests.post(run_url, json=payload, params=params, timeout=90)
+        res = requests.post(run_url, json=payload, headers=headers, params=params, timeout=90)
+        if res.status_code == 401:
+            return False, "Apify 인증 실패 (HTTP 401): APIFY_API_TOKEN이 유효하지 않거나 만료되었습니다.", None
         if res.status_code not in (200, 201):
             return False, f"Apify 오류 (HTTP {res.status_code}): {res.text[:200]}", None
 
