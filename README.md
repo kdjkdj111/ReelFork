@@ -81,7 +81,7 @@ npx vercel --prod
 
 ### 5. iOS 단축어
 
-단축어 iCloud 링크: https://www.icloud.com/shortcuts/ff533f5ea8a14de7a4741dcae0fe8fb1
+단축어 iCloud 링크: https://www.icloud.com/shortcuts/29f61e7e8eef4a9c9166c80f1c1290a5
 
 설치 흐름:
 1. 위 링크 또는 서비스 페이지(`/`)의 QR 코드로 단축어 추가

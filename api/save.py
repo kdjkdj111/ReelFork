@@ -88,18 +88,23 @@ def resolve_or_create_notion_db(access_token: str, duplicated_template_id: Optio
         "Content-Type": "application/json",
     }
 
-    # 1) 템플릿 복제 ID가 내려온 경우: DB 자체인지, 페이지 안의 인라인 DB인지 확인
+    # 1) 템플릿 복제 ID가 내려온 경우: Notion이 비동기로 복제를 마무리하는 데 1~3초 걸릴 수 있어 재시도 후 폴백
     if duplicated_template_id:
         clean_id = duplicated_template_id.replace("-", "")
-        db_res = requests.get(f"https://api.notion.com/v1/databases/{clean_id}", headers=headers, timeout=15)
-        if db_res.status_code == 200:
-            return clean_id, None
+        for attempt in range(4):
+            if attempt > 0:
+                time.sleep(1.5)
+            db_res = requests.get(f"https://api.notion.com/v1/databases/{clean_id}", headers=headers, timeout=15)
+            if db_res.status_code == 200:
+                return clean_id, None
 
-        children_res = requests.get(f"https://api.notion.com/v1/blocks/{clean_id}/children", headers=headers, timeout=15)
-        if children_res.status_code == 200:
-            for block in children_res.json().get("results", []):
-                if block.get("type") == "child_database":
-                    return block["id"].replace("-", ""), None
+            children_res = requests.get(f"https://api.notion.com/v1/blocks/{clean_id}/children", headers=headers, timeout=15)
+            if children_res.status_code == 200:
+                for block in children_res.json().get("results", []):
+                    if block.get("type") == "child_database":
+                        return block["id"].replace("-", ""), None
+        # 전체 페이지 DB 템플릿인 경우 복제 완료 전이라도 duplicated_template_id 자체가 DB ID이므로 바로 사용
+        return clean_id, None
 
     # 2) 접근 가능한 기존 DB 검색
     search_db = requests.post(
@@ -198,6 +203,7 @@ def render_oauth_result_html(
     <p class="sub"><strong>{safe_ws}</strong>에 맛집 DB가 준비되었어요.<br />아래 개인 키를 복사해 iOS 단축어에 붙여넣으세요.</p>
     <div class="key-box" id="userKey">{safe_key}</div>
     <button class="btn btn-primary" id="copyBtn" onclick="copyKey()">📋 노션 연결 키 복사하기</button>
+    <a class="btn btn-secondary" href="https://www.icloud.com/shortcuts/29f61e7e8eef4a9c9166c80f1c1290a5" target="_blank">🚀 iOS 단축어 바로 추가하기</a>
     <a class="btn btn-secondary" href="{notion_url}" target="_blank">🗺️ 내 노션 맛집 DB 열기</a>
     <a class="btn btn-secondary" href="{stats_url}">📊 내 맛집 통계 보기</a>
     <div class="guide">
