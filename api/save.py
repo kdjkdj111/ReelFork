@@ -198,19 +198,18 @@ def render_oauth_result_html(
 </style></head>
 <body>
   <div class="card">
-    <div style="font-size:3.2rem">🎉</div>
+    <div style="font-size:3.2rem">🐷</div>
     <h1>노션 연결 완료!</h1>
-    <p class="sub"><strong>{safe_ws}</strong>에 맛집 DB가 준비되었어요.<br />아래 개인 키를 복사해 iOS 단축어에 붙여넣으세요.</p>
+    <p class="sub"><strong>{safe_ws}</strong>에 맛집 DB가 준비됐어요.<br />아래 키를 복사해서 iOS 단축어에 붙여넣으세요.</p>
     <div class="key-box" id="userKey">{safe_key}</div>
-    <button class="btn btn-primary" id="copyBtn" onclick="copyKey()">📋 노션 연결 키 복사하기</button>
-    <a class="btn btn-secondary" href="https://www.icloud.com/shortcuts/29f61e7e8eef4a9c9166c80f1c1290a5" target="_blank">🚀 iOS 단축어 바로 추가하기</a>
-    <a class="btn btn-secondary" href="{notion_url}" target="_blank">🗺️ 내 노션 맛집 DB 열기</a>
-    <a class="btn btn-secondary" href="{stats_url}">📊 내 맛집 통계 보기</a>
+    <button class="btn btn-primary" id="copyBtn" onclick="copyKey()">노션 연결 키 복사하기</button>
+    <a class="btn btn-secondary" href="https://www.icloud.com/shortcuts/29f61e7e8eef4a9c9166c80f1c1290a5" target="_blank">iOS 단축어 추가하기</a>
+    <a class="btn btn-secondary" href="{notion_url}" target="_blank">내 노션 맛집 DB 열기</a>
+    <a class="btn btn-secondary" href="{stats_url}">내 맛집 통계 보기</a>
     <div class="guide">
-      <strong>다음 단계</strong><br />
-      1. 위 <strong>노션 연결 키</strong>를 복사하세요.<br />
-      2. iOS 단축어 설치(또는 편집) 시 <strong>key</strong> 항목에 붙여넣으면 끝!<br />
-      3. 이 키는 서버에 저장되지 않으니 필요 시 안전하게 보관해 주세요.
+      <strong>꼭 확인해 주세요</strong><br />
+      · 이 키는 서버에 따로 저장되지 않으니 메모장 등에 보관해 두시면 좋아요.<br />
+      · 잃어버렸다면 다시 연결해서 기존 DB를 선택하면 새 키를 바로 받을 수 있어요.
     </div>
   </div>
   <script>
@@ -218,8 +217,8 @@ def render_oauth_result_html(
       const text = document.getElementById('userKey').textContent.trim();
       navigator.clipboard.writeText(text).then(() => {{
         const btn = document.getElementById('copyBtn');
-        btn.textContent = '✅ 복사 완료!';
-        setTimeout(() => btn.textContent = '📋 노션 연결 키 복사하기', 2000);
+        btn.textContent = '복사 완료!';
+        setTimeout(() => btn.textContent = '노션 연결 키 복사하기', 2000);
       }});
     }}
   </script>
